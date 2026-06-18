@@ -47,6 +47,8 @@ from tools.tool_result_storage import (
 
 logger = logging.getLogger(__name__)
 
+_KANBAN_TERMINAL_TOOLS = {"kanban_block", "kanban_complete"}
+
 # Maximum number of concurrent worker threads for parallel tool execution.
 # Mirrors the constant in ``run_agent`` for tests/imports that look here.
 _MAX_TOOL_WORKERS = 8
@@ -130,6 +132,72 @@ def _emit_cancelled_terminal_post_tool_call(
         middleware_trace=list(middleware_trace or []),
     )
     return result
+
+
+def _cleanup_background_processes_after_kanban_terminal_tool(
+    agent,
+    *,
+    function_name: str,
+    function_result: Any,
+    effective_task_id: str,
+) -> None:
+    """Tear down this worker's terminal backgrounds after block/complete.
+
+    A kanban worker that has called ``kanban_block`` or ``kanban_complete`` is
+    done with the card. Any ``terminal(background=True)`` sessions it started
+    are implementation detail and should not outlive that terminal task state.
+    The normal ``AIAgent.close()`` path also calls ``ProcessRegistry.kill_all``,
+    but this hook runs immediately after the successful lifecycle tool so
+    orphans cannot continue while the model/goal loop unwinds.
+    """
+    if function_name not in _KANBAN_TERMINAL_TOOLS:
+        return
+    kanban_worker_task_id = os.environ.get("HERMES_KANBAN_TASK")
+    if not kanban_worker_task_id:
+        return
+
+    # Only a successful lifecycle transition is terminal. Tool errors are JSON
+    # strings without ok=True; leave the worker alive so it can retry or explain
+    # the failure.
+    try:
+        payload = json.loads(function_result) if isinstance(function_result, str) else function_result
+    except Exception:
+        payload = None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return
+
+    try:
+        from tools.process_registry import process_registry
+    except Exception:
+        process_registry = None
+
+    ids = []
+    for candidate in (
+        effective_task_id,
+        getattr(agent, "session_id", None),
+        kanban_worker_task_id,
+    ):
+        if candidate and candidate not in ids:
+            ids.append(candidate)
+
+    if process_registry is not None:
+        for task_id in ids:
+            try:
+                process_registry.kill_all(task_id=task_id)
+            except Exception:
+                logger.debug("failed to kill terminal backgrounds for %s", task_id, exc_info=True)
+
+    # Stop the current tool loop immediately. This prevents a model response
+    # that bundled kanban_block/complete with later tool calls from starting
+    # more work after the board state is already terminal, and makes the next
+    # conversation-loop iteration exit without another provider call.
+    try:
+        agent.interrupt("kanban task reached terminal state")
+    except Exception:
+        try:
+            agent._interrupt_requested = True
+        except Exception:
+            pass
 
 
 def _tool_search_scoped_names(agent) -> frozenset:
@@ -746,6 +814,12 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # String results pass through unchanged.
         _tool_content = agent._tool_result_content_for_active_model(name, function_result)
         messages.append(make_tool_result_message(name, _tool_content, tc.id))
+        _cleanup_background_processes_after_kanban_terminal_tool(
+            agent,
+            function_name=name,
+            function_result=function_result,
+            effective_task_id=effective_task_id,
+        )
 
         # ── Per-tool /steer drain ───────────────────────────────────
         # Same as the sequential path: drain between each collected
@@ -1377,6 +1451,12 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         # (see parallel path for rationale). String results pass through.
         _tool_content = agent._tool_result_content_for_active_model(function_name, function_result)
         messages.append(make_tool_result_message(function_name, _tool_content, tool_call.id))
+        _cleanup_background_processes_after_kanban_terminal_tool(
+            agent,
+            function_name=function_name,
+            function_result=function_result,
+            effective_task_id=effective_task_id,
+        )
 
         # ── Per-tool /steer drain ───────────────────────────────────
         # Drain pending steer BETWEEN individual tool calls so the
